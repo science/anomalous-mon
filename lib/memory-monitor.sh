@@ -22,8 +22,12 @@
 #   consecutive ~1-minute cycles. This is deliberately NOT a raw slope: a tiny
 #   process creeping a few bytes a year never qualifies (below the floor and
 #   below the per-cycle delta), while a job ballooning GB/minute trips quickly.
-#   Per-process overrides (MEM_GROWTH_OVERRIDES, comm -> cycles) let known
-#   legitimate growers (browsers, ballooning VMs) need a longer streak.
+#   Per-process overrides (MEM_GROWTH_OVERRIDES, name -> "cycles[:ceiling_mb]")
+#   let known legitimate growers (browsers, ballooning VMs) need a longer
+#   streak — but only while they stay below a size ceiling. Past it the grace
+#   period is gone and the default streak applies. Overrides match the program
+#   (argv[0] basename) first, then the kernel name. See _mem_growth_rule and
+#   PLAN-memory-grace-ceiling.md.
 #
 # Signal B reuses cpu-monitor's consecutive-cycle state machine, so like CPU
 # alerts it is purely cycle-counted (no wall-clock) and resets the moment a
@@ -86,7 +90,9 @@ _memory_sample_cmd() {
             pid = ""; rss = ""; name = ""
         }
         FNR == 1 { flush(); n = split(FILENAME, a, "/"); pid = a[n-1] }
-        /^Name:/  { name = $2 }
+        # Keep the WHOLE name: Firefox children are "Isolated Web Co",
+        # "Web Content", … — taking $2 alone reported them as "Isolated".
+        /^Name:/  { name = $0; sub(/^Name:[ \t]*/, "", name) }
         /^VmRSS:/ { rss = $2 }
         END { flush() }
     ' "${_MEM_PROC_ROOT:-/proc}"/[0-9]*/status 2>/dev/null || true
@@ -182,14 +188,94 @@ _mem_kb_to_gb() { awk -v kb="$1" 'BEGIN { printf "%.1f", kb/1024/1024 }'; }
 # Float >=: returns 0 (true) if $1 >= $2.
 _mem_ge_float() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a+0 >= b+0) }'; }
 
-# Per-process growth-cycle threshold (MEM_GROWTH_OVERRIDES, else default).
-_mem_growth_cycles() {
-    local name="$1" default="$2"
-    if declare -p MEM_GROWTH_OVERRIDES &>/dev/null; then
-        local o="${MEM_GROWTH_OVERRIDES[$name]+${MEM_GROWTH_OVERRIDES[$name]}}"
-        [[ -n "$o" ]] && { echo "$o"; return; }
+# Parse a sample (from _memory_sample_cmd or a mock) into the CALLER's
+# variables, via bash dynamic scoping: the caller declares local
+# `seen_rss seen_name` (assoc arrays) and `sys_total sys_avail sys_swap_total
+# sys_swap_free sys_psi`. A proc line's name is everything after the RSS, so
+# multi-word kernel names ("Isolated Web Co") survive; ':' becomes '_' because
+# it is the state file's field separator.
+_mem_parse_sample() {
+    local sample="$1"
+    local kind f1 f2 rest
+    while read -r kind f1 f2 rest; do
+        case "$kind" in
+            sys)
+                sys_total="$f1"; sys_avail="$f2"
+                read -r sys_swap_total sys_swap_free sys_psi _ <<< "$rest"
+                ;;
+            proc)
+                [[ "$f1" =~ ^[0-9]+$ && "$f2" =~ ^[0-9]+$ ]] || continue
+                seen_rss[$f1]="$f2"
+                rest="${rest:-?}"
+                seen_name[$f1]="${rest//:/_}"
+                ;;
+        esac
+    done <<< "$sample"
+}
+
+# Program name of a PID: basename of argv[0] from /proc/<pid>/cmdline, cut at
+# the first space (some programs rewrite their cmdline into one
+# space-separated string). Sets _MEM_PROG ("" if unreadable — e.g. the process
+# already exited). Unlike the kernel name it isn't truncated to 15 chars
+# (qemu-system-x86_64) or renamed by the program (Firefox's "Isolated Web Co"
+# children are firefox-bin). No subshell; only called for large growers.
+_mem_prog_name() {
+    _MEM_PROG=""
+    local argv0=""
+    IFS= read -r -d '' argv0 2>/dev/null < "${_MEM_PROC_ROOT:-/proc}/$1/cmdline" || true
+    argv0="${argv0%% *}"
+    _MEM_PROG="${argv0##*/}"
+}
+
+# Resolve the Signal B growth rule for one process. Sets:
+#   _MEM_PROG             program name (see _mem_prog_name)
+#   _MEM_RULE_CYCLES      growing cycles needed before alerting
+#   _MEM_RULE_KEY         the MEM_GROWTH_OVERRIDES key that matched, or ""
+#   _MEM_RULE_CEILING_KB  that override's grace ceiling (0 if no override)
+#   _MEM_RULE_OVER_CEIL   1 if the process is at/over the ceiling, else 0
+#
+# Override values are "cycles" or "cycles:ceiling_mb"; a bare "cycles" gets
+# MEM_GROWTH_GRACE_CEILING_MB. Below the ceiling the override's cycle count
+# applies; at/over it the grace period is gone and the process gets the
+# STRICTER of override and default — so a process that legitimately grows to a
+# natural size (a tab loading, a VM filling its RAM) is tolerated, but growth
+# past that size is judged like any other process. Lookup tries the program
+# name first, then the kernel name. See PLAN-memory-grace-ceiling.md.
+_mem_growth_rule() {
+    local pid="$1" name="$2" rss="$3" default="$4"
+    _MEM_RULE_CYCLES="$default"; _MEM_RULE_KEY=""
+    _MEM_RULE_CEILING_KB=0; _MEM_RULE_OVER_CEIL=0
+    _mem_prog_name "$pid"
+    declare -p MEM_GROWTH_OVERRIDES &>/dev/null || return 0
+
+    local key spec=""
+    for key in "$_MEM_PROG" "$name"; do
+        [[ -n "$key" && -n "${MEM_GROWTH_OVERRIDES[$key]+x}" ]] || continue
+        spec="${MEM_GROWTH_OVERRIDES[$key]}"
+        _MEM_RULE_KEY="$key"
+        break
+    done
+    [[ -n "$spec" ]] || return 0
+
+    local cycles="${spec%%:*}" ceiling_mb=""
+    [[ "$spec" == *:* ]] && ceiling_mb="${spec#*:}"
+    [[ -n "$ceiling_mb" ]] || ceiling_mb="${MEM_GROWTH_GRACE_CEILING_MB:-4096}"
+    # Garbage override → behave as if there were none.
+    if ! [[ "$cycles" =~ ^[0-9]+$ && "$ceiling_mb" =~ ^[0-9]+$ ]] || (( cycles < 1 )); then
+        _MEM_RULE_KEY=""
+        return 0
     fi
-    echo "$default"
+
+    _MEM_RULE_CEILING_KB=$(( ceiling_mb * 1024 ))
+    if (( rss >= _MEM_RULE_CEILING_KB )); then
+        _MEM_RULE_OVER_CEIL=1
+        # Explicit if, not `(( … )) && …`: a false test as the function's last
+        # command would return 1 and abort the caller's cycle under set -e.
+        if (( cycles < default )); then _MEM_RULE_CYCLES="$cycles"; fi
+    else
+        _MEM_RULE_CYCLES="$cycles"
+    fi
+    return 0
 }
 
 # ── Main check ────────────────────────────────────────────────────────
@@ -215,20 +301,7 @@ memory_check() {
     # Parse sample into this-tick snapshots.
     declare -A seen_rss seen_name
     local sys_total=0 sys_avail=0 sys_swap_total=0 sys_swap_free=0 sys_psi=0
-    local kind f1 f2 f3 f4 f5
-    while read -r kind f1 f2 f3 f4 f5; do
-        case "$kind" in
-            sys)
-                sys_total="$f1"; sys_avail="$f2"; sys_swap_total="$f3"
-                sys_swap_free="$f4"; sys_psi="$f5"
-                ;;
-            proc)
-                [[ "$f1" =~ ^[0-9]+$ && "$f2" =~ ^[0-9]+$ ]] || continue
-                seen_rss[$f1]="$f2"
-                seen_name[$f1]="${f3:-?}"
-                ;;
-        esac
-    done <<< "$sample"
+    _mem_parse_sample "$sample"
 
     # ── Signal B: per-process runaway growth ──────────────────────────
     local pid
@@ -255,16 +328,22 @@ memory_check() {
         _MEM_STREAK[$pid]="$streak"
         _MEM_ALERTED[$pid]="$alerted"
 
-        local cycles
-        cycles="$(_mem_growth_cycles "$name" "$def_cycles")"
-        if (( rss >= floor_kb && streak >= cycles )) && [[ "$alerted" != "1" ]]; then
-            local rss_gb growth_mb
+        # Only large, growing, not-yet-alerted processes can alert; resolve
+        # the (cmdline-reading) growth rule for those few only.
+        (( rss >= floor_kb && streak > 0 )) && [[ "$alerted" != "1" ]] || continue
+        _mem_growth_rule "$pid" "$name" "$rss" "$def_cycles"
+        if (( streak >= _MEM_RULE_CYCLES )); then
+            local rss_gb growth_mb who ceil_note=""
             rss_gb="$(_mem_kb_to_gb "$rss")"
             # Per-cycle delta is naturally tens–hundreds of MB; show MB (showing
             # GB rounds a 200 MB/cycle climb to a misleading "+0.0 GB").
             growth_mb=$(( (rss - prev_rss) / 1024 ))
+            who="$name"
+            [[ -n "$_MEM_PROG" && "$_MEM_PROG" != "$name" ]] && who="${name} [${_MEM_PROG}]"
+            (( _MEM_RULE_OVER_CEIL == 1 )) && \
+                ceil_note="; past the $(_mem_kb_to_gb "$_MEM_RULE_CEILING_KB") GB grace ceiling for ${_MEM_RULE_KEY}"
             send_alert "mem" "mem:runaway:${pid}" \
-                "Runaway memory: ${name} (pid ${pid}) at ${rss_gb} GB and climbing (+${growth_mb} MB last cycle, ${streak} cycles) — about to OOM? kill ${pid}, or re-run it under runcapped" \
+                "Runaway memory: ${who} (pid ${pid}) at ${rss_gb} GB and climbing (+${growth_mb} MB last cycle, ${streak} cycles${ceil_note}) — about to OOM? kill ${pid}, or re-run it under runcapped" \
                 "mem:runaway:${name}"
             _MEM_ALERTED[$pid]=1
         fi
@@ -344,15 +423,7 @@ memory_status() {
 
     declare -A seen_rss seen_name
     local sys_total=0 sys_avail=0 sys_swap_total=0 sys_swap_free=0 sys_psi=0
-    local kind f1 f2 f3 f4 f5
-    while read -r kind f1 f2 f3 f4 f5; do
-        case "$kind" in
-            sys) sys_total="$f1"; sys_avail="$f2"; sys_swap_total="$f3"
-                 sys_swap_free="$f4"; sys_psi="$f5" ;;
-            proc) [[ "$f1" =~ ^[0-9]+$ ]] || continue
-                  seen_rss[$f1]="$f2"; seen_name[$f1]="${f3:-?}" ;;
-        esac
-    done <<< "$sample"
+    _mem_parse_sample "$sample"
 
     printf "  RAM available:   %s GB / %s GB\n" \
         "$(_mem_kb_to_gb "$sys_avail")" "$(_mem_kb_to_gb "$sys_total")"
@@ -375,12 +446,14 @@ memory_status() {
         (( streak > 0 && rss >= floor_kb )) || continue
         any=1
         local name="${_MEM_NAME[$pid]}"
-        local cycles
-        cycles="$(_mem_growth_cycles "$name" "$def_cycles")"
+        _mem_growth_rule "$pid" "$name" "$rss" "$def_cycles"
+        local who="$name"
+        [[ -n "$_MEM_PROG" && "$_MEM_PROG" != "$name" ]] && who="${name} [${_MEM_PROG}]"
         local flag=""
-        [[ "${_MEM_ALERTED[$pid]:-0}" == "1" ]] && flag=" [ALERTED]"
+        (( _MEM_RULE_OVER_CEIL == 1 )) && flag=" (past grace ceiling)"
+        [[ "${_MEM_ALERTED[$pid]:-0}" == "1" ]] && flag="${flag} [ALERTED]"
         printf "  growing: %s (pid %s): %s GB, %s/%s cycles%s\n" \
-            "$name" "$pid" "$(_mem_kb_to_gb "$rss")" "$streak" "$cycles" "$flag"
+            "$who" "$pid" "$(_mem_kb_to_gb "$rss")" "$streak" "$_MEM_RULE_CYCLES" "$flag"
     done
     (( any == 0 )) && echo "  No processes in a growth streak (all clear)"
 }

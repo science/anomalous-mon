@@ -564,7 +564,13 @@ MEM_HEALTHY_SYS="sys 33554432 20971520 33554432 31457280 0"
 reset_mem_state() {
     reset_test_state
     unset _MEM_SAMPLE_CMD _MOCK_MEM_DATA _MEM_NOW MEM_GROWTH_OVERRIDES
+    unset MEM_GROWTH_GRACE_CEILING_MB
     rm -f "$TEST_TMP/mem.state" "$TEST_TMP/mem.alerts"
+    # Fake /proc for the override lookup's cmdline read. Empty by default, so
+    # mocked PIDs never read the REAL /proc/<pid>/cmdline of whatever process
+    # has that number on the test machine. set_mock_cmdline populates it.
+    _MEM_PROC_ROOT="$TEST_TMP/mem-proc"
+    rm -rf "$_MEM_PROC_ROOT"; mkdir -p "$_MEM_PROC_ROOT"
     MEM_GROWTH_FLOOR_MB=1024
     MEM_GROWTH_TICK_MB=150
     MEM_GROWTH_CYCLES=5
@@ -659,6 +665,123 @@ else
     test_result "Memory: per-process override delays alert (5 < 10 cycles)" "fail"
 fi
 unset MEM_GROWTH_OVERRIDES
+
+# ── Grace ceiling + program-name matching (PLAN-memory-grace-ceiling.md) ──
+# Motivated by 2026-11-21: a Firefox tab (kernel name "Isolated Web Co",
+# argv0 firefox-bin) leaked 3 GB -> 7 GB. The [firefox-bin] override never
+# matched, and once it does it must not shelter growth past a sane size.
+
+# set_mock_cmdline PID ARGV0 [ARGS...] — fake /proc/<pid>/cmdline (NUL-separated)
+set_mock_cmdline() {
+    local pid="$1"; shift
+    mkdir -p "$_MEM_PROC_ROOT/$pid"
+    printf '%s\0' "$@" > "$_MEM_PROC_ROOT/$pid/cmdline"
+}
+
+# Grow a process for N cycles: mem_grow PID NAME START_KB STEP_KB N
+mem_grow() {
+    local pid="$1" name="$2" rss="$3" step="$4" n="$5" i
+    for (( i = 0; i < n; i++ )); do
+        set_mock_memory "$MEM_HEALTHY_SYS" "proc ${pid} ${rss} ${name}"
+        memory_check "$TEST_TMP/mem.state" "$TEST_TMP/mem.alerts"
+        rss=$(( rss + step ))
+    done
+}
+
+# --- Sampler keeps a multi-word kernel name (was truncated to "Isolated") ---
+reset_mem_state
+unset _MEM_SAMPLE_CMD
+fakeproc="$TEST_TMP/fakeproc-names"
+rm -rf "$fakeproc"; mkdir -p "$fakeproc/400"
+printf 'Name:\tIsolated Web Co\nVmRSS:\t3000000 kB\n' > "$fakeproc/400/status"
+out="$(_MEM_PROC_ROOT="$fakeproc" _memory_sample_cmd)"
+if [[ "$out" == *"proc 400 3000000 Isolated Web Co"* ]]; then
+    test_result "Memory sampler: multi-word kernel name kept whole" "pass"
+else
+    test_result "Memory sampler: multi-word kernel name kept whole" "fail"
+fi
+
+# --- Override matches the program (argv0) when the kernel name differs ---
+reset_mem_state
+declare -gA MEM_GROWTH_OVERRIDES=([firefox-bin]="20:3072")
+set_mock_cmdline 4100 /usr/lib/firefox/firefox-bin -contentproc -isForBrowser
+mem_grow 4100 "Isolated Web Co" 1100000 200000 7   # 6 growing cycles, ends ~2.2 GB
+if [[ -z "$ALERT_LOG" ]]; then
+    test_result "Memory grace: override matched via argv0 (Isolated Web Co → firefox-bin), no alert under ceiling" "pass"
+else
+    test_result "Memory grace: override matched via argv0 (Isolated Web Co → firefox-bin), no alert under ceiling" "fail"
+fi
+
+# --- Without the cmdline, the same process falls back to the default rule ---
+# (proves the previous test passed BECAUSE of the argv0 match)
+reset_mem_state
+declare -gA MEM_GROWTH_OVERRIDES=([firefox-bin]="20:3072")
+mem_grow 4100 "Isolated Web Co" 1100000 200000 7
+if [[ "$ALERT_LOG" == *"mem:runaway:4100"* ]]; then
+    test_result "Memory grace: no argv0 match → default 5-cycle rule applies" "pass"
+else
+    test_result "Memory grace: no argv0 match → default 5-cycle rule applies" "fail"
+fi
+
+# --- Ceiling: grace period ends when the process crosses it ---
+# 2.2 GB start, +~195 MB/cycle: streak hits 5 at ~3.05 GB, the tick it
+# crosses the 3072 MB ceiling (3145728 kB). Must be silent the tick before.
+reset_mem_state
+declare -gA MEM_GROWTH_OVERRIDES=([firefox-bin]="20:3072")
+set_mock_cmdline 4100 /usr/lib/firefox/firefox-bin -contentproc
+mem_grow 4100 "Isolated Web Co" 2200000 200000 5   # last tick 3000000 kB, streak 4
+before_ceiling="$ALERT_LOG"
+mem_grow 4100 "Isolated Web Co" 3200000 200000 1   # 3200000 kB ≥ ceiling, streak 5
+if [[ -z "$before_ceiling" && "$ALERT_LOG" == *"mem:runaway:4100"* \
+      && "$ALERT_LOG" == *"grace ceiling for firefox-bin"* ]]; then
+    test_result "Memory grace: crossing the ceiling ends the grace period (alert names the ceiling)" "pass"
+else
+    test_result "Memory grace: crossing the ceiling ends the grace period (alert names the ceiling)" "fail"
+fi
+
+# --- Alert shows "kernel name [program]" when they differ ---
+if [[ "$ALERT_LOG" == *"Runaway memory: Isolated Web Co [firefox-bin] (pid 4100)"* ]] \
+   && echo -e "$ALERT_LOG" | grep -qE '\|mem:runaway:Isolated Web Co$'; then
+    test_result "Memory grace: alert shows 'Isolated Web Co [firefox-bin]', group keeps kernel name" "pass"
+else
+    test_result "Memory grace: alert shows 'Isolated Web Co [firefox-bin]', group keeps kernel name" "fail"
+fi
+
+# --- Bare-cycles override inherits MEM_GROWTH_GRACE_CEILING_MB ---
+# [bigvm]=10 with a 2048 MB (2097152 kB) global ceiling. 1.1 GB +~195 MB/cycle
+# reaches streak 5 at 2100000 kB — just over the ceiling — so the default
+# 5-cycle rule applies and it alerts, where the bare 10-cycle override alone
+# (the earlier "override delays alert" test, same growth) stayed silent.
+reset_mem_state
+MEM_GROWTH_GRACE_CEILING_MB=2048
+declare -gA MEM_GROWTH_OVERRIDES=([bigvm]=10)
+mem_grow 2000 bigvm 1100000 200000 6
+if [[ "$ALERT_LOG" == *"mem:runaway:2000"* && "$ALERT_LOG" == *"2.0 GB grace ceiling for bigvm"* ]]; then
+    test_result "Memory grace: bare-cycles override uses MEM_GROWTH_GRACE_CEILING_MB" "pass"
+else
+    test_result "Memory grace: bare-cycles override uses MEM_GROWTH_GRACE_CEILING_MB" "fail"
+fi
+
+# --- An override STRICTER than the default stays strict above its ceiling ---
+reset_mem_state
+declare -gA MEM_GROWTH_OVERRIDES=([tight]="3:1024")
+mem_grow 2000 tight 1200000 200000 4               # streak 3, all above 1 GB
+if [[ "$ALERT_LOG" == *"mem:runaway:2000"* ]]; then
+    test_result "Memory grace: stricter-than-default override not loosened past its ceiling" "pass"
+else
+    test_result "Memory grace: stricter-than-default override not loosened past its ceiling" "fail"
+fi
+
+# --- Garbage override value is ignored (default rule), no crash ---
+reset_mem_state
+declare -gA MEM_GROWTH_OVERRIDES=([python]="lots:of")
+mem_grow 2000 python 1100000 200000 6
+if [[ "$ALERT_LOG" == *"mem:runaway:2000"* ]]; then
+    test_result "Memory grace: garbage override value ignored → default rule" "pass"
+else
+    test_result "Memory grace: garbage override value ignored → default rule" "fail"
+fi
+unset MEM_GROWTH_OVERRIDES MEM_GROWTH_GRACE_CEILING_MB
 
 # --- System pressure: low combined headroom → pressure alert ---
 reset_mem_state
@@ -792,7 +915,7 @@ else
 fi
 
 # Reset so later sections don't pick up the mock or config
-unset _MEM_SAMPLE_CMD _MOCK_MEM_DATA _MEM_NOW
+unset _MEM_SAMPLE_CMD _MOCK_MEM_DATA _MEM_NOW _MEM_PROC_ROOT
 unset MEM_GROWTH_FLOOR_MB MEM_GROWTH_TICK_MB MEM_GROWTH_CYCLES
 unset MEM_MIN_HEADROOM_MB MEM_PSI_FULL_PCT MEM_PRESSURE_COOLDOWN
 

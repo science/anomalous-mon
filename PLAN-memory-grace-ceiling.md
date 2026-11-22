@@ -1,6 +1,26 @@
 # PLAN: Memory-growth grace periods get a size ceiling (and actually match)
 
-> **Status: Pending** — design written 2026-11-21, before implementation.
+> **Status: Implemented** (2026-11-21) — `_mem_growth_rule`, `_mem_prog_name`
+> and `_mem_parse_sample` in `lib/memory-monitor.sh`. Config is
+> `MEM_GROWTH_OVERRIDES` + `MEM_GROWTH_GRACE_CEILING_MB` in
+> `etc/anomalous-mon.conf`. Tests are the "Grace ceiling + program-name
+> matching" block in the Memory Monitor section of `test/test-anomalous-mon.sh`
+> (8 new checks). Shipped as designed below.
+>
+> **Implementation note — a `set -e` trap caught by the suite.** The first
+> draft ended the over-ceiling branch of `_mem_growth_rule` with
+> `(( cycles < default )) && _MEM_RULE_CYCLES=…`. When the override is looser
+> than the default (the normal case, e.g. Firefox's 20 vs 5), that test is
+> false, so the function returned 1. `bin/anomalous-mon` runs under
+> `set -euo pipefail`, so this would have aborted the whole monitoring cycle at
+> exactly the moment a sheltered process crossed its ceiling: the case this
+> change exists for. The ceiling test died on it (the suite also runs under
+> `set -e`). It now uses an explicit `if` plus `return 0`.
+>
+> **Checked against the live machine:** a real Firefox tab resolves to the
+> `firefox-bin` key, the main browser process (`/usr/bin/firefox`) to
+> `firefox`, and the dev-1 VM's `qemu-system-x86` to `qemu-system-x86_64`. Each
+> gets its grace period below its ceiling and the default 5 cycles above it.
 
 ## Context — the incident that motivated it
 
