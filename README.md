@@ -56,7 +56,7 @@ DISK_WARN_PCT=80           # percent-used threshold for WARN
 DISK_CRIT_PCT=92           # percent-used threshold for CRITICAL
 DISK_MIN_FREE_GB=10        # WARN is AND-gated by this absolute headroom
 
-MEM_MIN_HEADROOM_MB=2048   # (A) alert when MemAvailable+SwapFree falls below this
+MEM_MIN_HEADROOM_MB=14336  # (A) alert when MemAvailable+SwapFree falls below this
 MEM_PSI_FULL_PCT=20        # (A) ...or when memory PSI 'full' avg60 >= this (stalling)
 MEM_GROWTH_FLOOR_MB=1024   # (B) ignore any process whose RSS is below ~1 GB
 MEM_GROWTH_TICK_MB=150     # (B) a cycle counts only if RSS grew >= this since last
