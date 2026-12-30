@@ -1894,6 +1894,29 @@ else
 fi
 unset CPU_SUSTAINED_OVERRIDES
 
+# --- Shipped config: Unreal and Blender grace periods ---
+# In subshells, so the shipped thresholds don't leak into later tests.
+if ( source "$PROJECT_DIR/etc/anomalous-mon.conf"
+     [[ "$(_get_sustained_cycles UnrealEditor 5)" == "120" && "$(_get_sustained_cycles blender 5)" == "120" ]] ); then
+    test_result "Shipped config: UnrealEditor and blender get the 120-cycle CPU grace period" "pass"
+else
+    test_result "Shipped config: UnrealEditor and blender get the 120-cycle CPU grace period" "fail"
+fi
+
+# 16 GB climbing ~490 MB/cycle (the 2026-12-29 false alarm) is silent; the same
+# climb past the 22528 MB (23068672 kB) ceiling alerts.
+if ( reset_mem_state
+     source "$PROJECT_DIR/etc/anomalous-mon.conf"
+     set_mock_cmdline 4200 /opt/unreal/Engine/Binaries/Linux/UnrealEditor Portrait.uproject
+     mem_grow 4200 UnrealEditor 16000000 500000 7
+     [[ "$ALERT_LOG" != *"mem:runaway"* ]] || exit 1
+     mem_grow 4200 UnrealEditor 23100000 500000 1
+     [[ "$ALERT_LOG" == *"mem:runaway:4200"* && "$ALERT_LOG" == *"grace ceiling for UnrealEditor"* ]] ); then
+    test_result "Shipped config: UnrealEditor may grow to 22 GB, alerts past it" "pass"
+else
+    test_result "Shipped config: UnrealEditor may grow to 22 GB, alerts past it" "fail"
+fi
+
 # --- Full cycle: sample → detect → alert → clear ---
 reset_test_state
 set_mock_ps "7777 90.0 runaway"
