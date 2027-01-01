@@ -1964,6 +1964,7 @@ bat_reset() {
     reset_test_state
     rm -f "$TEST_TMP/bat.alerts" "$TEST_TMP/bat.sampled"
     unset _BATTERY_NOW
+    _BATTERY_HOLD_FILE="$TEST_TMP/no-hold"
 }
 
 # --- All checks disabled (the default) → never samples, never alerts ---
@@ -1995,6 +1996,95 @@ if [[ "$ALERT_LOG" == *"battery:BAT1:low|"*"AC online"* ]]; then
 else
     test_result "Battery: below LOW on AC → low alert (AC online, not charging)" "fail"
 fi
+
+# --- Below LOW on AC but already charging → must not claim it isn't charging ---
+bat_reset
+set_mock_battery "BAT0 8 Charging 1 70"
+battery_check "$TEST_TMP/bat.alerts" 60 "" "" 1800 || true
+if [[ "$ALERT_LOG" == *"battery:BAT0:low|"*"8%"*"AC online and charging"* && "$ALERT_LOG" != *"not charging"* ]]; then
+    test_result "Battery: below LOW while charging → says charging, not a charge fault" "pass"
+else
+    test_result "Battery: below LOW while charging → says charging, not a charge fault" "fail"
+fi
+
+# --- Below LOW on AC and discharging → says so ---
+bat_reset
+set_mock_battery "BAT0 40 Discharging 1 70"
+battery_check "$TEST_TMP/bat.alerts" 60 "" "" 1800 || true
+if [[ "$ALERT_LOG" == *"battery:BAT0:low|"*"AC online but the pack is discharging"* ]]; then
+    test_result "Battery: below LOW, discharging despite AC → says discharging" "pass"
+else
+    test_result "Battery: below LOW, discharging despite AC → says discharging" "fail"
+fi
+
+# --- Hold file: a deliberate drain mutes only that pack's low check, on AC, until expiry ---
+bat_reset
+_BATTERY_HOLD_FILE="$TEST_TMP/bat.hold"; echo "BAT0 2000" > "$_BATTERY_HOLD_FILE"
+_BATTERY_NOW=1000
+set_mock_battery "BAT0 20 Discharging 1 70"
+battery_check "$TEST_TMP/bat.alerts" 60 75 70 1800 || true
+if [[ -z "$ALERT_LOG" ]]; then
+    test_result "Battery: hold mutes the low check for the pack under test" "pass"
+else
+    test_result "Battery: hold mutes the low check for the pack under test" "fail"
+fi
+
+bat_reset
+_BATTERY_HOLD_FILE="$TEST_TMP/bat.hold"; echo "BAT0 2000" > "$_BATTERY_HOLD_FILE"
+_BATTERY_NOW=1000
+set_mock_battery "BAT0 20 Discharging 1 70\nBAT1 50 Not_charging 1 70"
+battery_check "$TEST_TMP/bat.alerts" 60 75 70 1800 || true
+if [[ "$ALERT_LOG" == *"battery:BAT1:low"* && "$ALERT_LOG" != *"BAT0"* ]]; then
+    test_result "Battery: hold does not cover the other pack" "pass"
+else
+    test_result "Battery: hold does not cover the other pack" "fail"
+fi
+
+bat_reset
+_BATTERY_HOLD_FILE="$TEST_TMP/bat.hold"; echo "BAT0 2000" > "$_BATTERY_HOLD_FILE"
+_BATTERY_NOW=1000
+set_mock_battery "BAT0 20 Discharging 0 70"
+battery_check "$TEST_TMP/bat.alerts" 60 75 70 1800 || true
+if [[ "$ALERT_LOG" == *"battery:BAT0:low|"*"AC offline"* ]]; then
+    test_result "Battery: AC loss during a hold still alerts" "pass"
+else
+    test_result "Battery: AC loss during a hold still alerts" "fail"
+fi
+
+bat_reset
+_BATTERY_HOLD_FILE="$TEST_TMP/bat.hold"; echo "BAT0 2000" > "$_BATTERY_HOLD_FILE"
+_BATTERY_NOW=2000
+set_mock_battery "BAT0 20 Discharging 1 70"
+battery_check "$TEST_TMP/bat.alerts" 60 75 70 1800 || true
+if [[ "$ALERT_LOG" == *"battery:BAT0:low"* ]]; then
+    test_result "Battery: expired hold no longer mutes" "pass"
+else
+    test_result "Battery: expired hold no longer mutes" "fail"
+fi
+
+bat_reset
+_BATTERY_HOLD_FILE="$TEST_TMP/bat.hold"; echo "BAT0 2000" > "$_BATTERY_HOLD_FILE"
+_BATTERY_NOW=1000
+set_mock_battery "BAT0 20 Discharging 1 100"
+battery_check "$TEST_TMP/bat.alerts" 60 75 70 1800 || true
+if [[ "$ALERT_LOG" == *"battery:BAT0:threshold"* ]]; then
+    test_result "Battery: hold leaves the threshold check active" "pass"
+else
+    test_result "Battery: hold leaves the threshold check active" "fail"
+fi
+
+bat_reset
+_BATTERY_HOLD_FILE="$TEST_TMP/bat.hold"; echo "BAT0 soon" > "$_BATTERY_HOLD_FILE"
+_BATTERY_NOW=1000
+set_mock_battery "BAT0 20 Discharging 1 70"
+battery_check "$TEST_TMP/bat.alerts" 60 75 70 1800 || true
+if [[ "$ALERT_LOG" == *"battery:BAT0:low"* ]]; then
+    test_result "Battery: garbage hold file is ignored" "pass"
+else
+    test_result "Battery: garbage hold file is ignored" "fail"
+fi
+
+unset _BATTERY_HOLD_FILE
 
 # --- Exactly at LOW → no alert (strictly below) ---
 bat_reset

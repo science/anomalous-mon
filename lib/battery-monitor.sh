@@ -12,20 +12,28 @@
 # are untouched):
 #
 #   - low:       a pack's capacity < LOW_PCT. On battery power that means the
-#                mains are gone (breaker trip, outage); on AC it means the pack
-#                is not charging back up (charge cap or EC fault, dying pack).
+#                mains are gone (breaker trip, outage); on AC the message says
+#                what the pack is doing. "Charging" means it is already
+#                recovering: it ran low, or its charge gauge corrected itself
+#                (t480 BAT0 went 68% -> 6% in 3 s on 2026-12-30). Not charging
+#                means a charge cap or EC fault, or a dying pack.
 #   - high:      a pack's capacity > HIGH_PCT — the charge cap is not holding.
 #   - threshold: a pack's charge_control_end_threshold != EXPECT_END_THRESHOLD —
 #                the cap itself was lost (EC reset, unit not applied). This is
 #                the leading indicator; "high" only notices once the pack has
 #                actually charged past the cap.
 #
+# A deliberate drain (a capacity test) can mute the low check for one pack by
+# writing "<pack> <expiry-epoch>" to the hold file. It is honoured only while AC
+# is online and only until the expiry, and /run empties at boot, so a forgotten
+# hold cannot hide an outage or last. High and threshold are never muted.
+#
 # Alert-state file format (one entry per line): battery:<pack>:<check>:<epoch>
 #
 # For testing, set _BATTERY_SAMPLE_CMD to a function emitting lines of
 # "<pack> <capacity> <status> <ac_online> <end_threshold|->", _BATTERY_PS_ROOT
 # to point the default sampler at a fake /sys/class/power_supply, and
-# _BATTERY_NOW to pin the clock.
+# _BATTERY_HOLD_FILE to redirect the hold file, _BATTERY_NOW to pin the clock.
 
 # Default sampler. One line per system battery (type Battery, scope not
 # Device — a wireless mouse is also a power_supply "Battery"). Spaces in the
@@ -55,6 +63,17 @@ _battery_sample_cmd() {
 }
 
 _battery_now() { echo "${_BATTERY_NOW:-$(date +%s)}"; }
+
+# True if PACK's low check is muted by an unexpired line in the hold file.
+_battery_low_held() {
+    local pack="$1" file="${_BATTERY_HOLD_FILE:-/run/battery-capacity-test.hold}" p until
+    [[ -r "$file" ]] || return 1
+    while read -r p until; do
+        [[ "$p" == "$pack" && "$until" =~ ^[0-9]+$ ]] || continue
+        (( $(_battery_now) < until )) && return 0
+    done < "$file" 2>/dev/null
+    return 1
+}
 
 # Load alert state into _BATTERY_ALERTED (key → epoch).
 _load_battery_alerts() {
@@ -107,9 +126,16 @@ battery_check() {
     while read -r pack cap status ac end; do
         [[ -z "$pack" || ! "$cap" =~ ^[0-9]+$ ]] && continue
         local ac_word="AC offline — running on battery (breaker trip or outage?)"
-        [[ "$ac" == "1" ]] && ac_word="AC online but not charging back up (charge cap or EC fault, or a failing pack?)"
+        if [[ "$ac" == "1" ]]; then
+            case "$status" in
+                Charging)    ac_word="AC online and charging, so it is recovering (it ran low, or its charge gauge corrected itself; if this repeats, suspect a failing pack)" ;;
+                Discharging) ac_word="AC online but the pack is discharging (force-discharge left on, or an EC fault?)" ;;
+                *)           ac_word="AC online but not charging back up (charge cap or EC fault, or a failing pack?)" ;;
+            esac
+        fi
 
-        if [[ -n "$low" ]] && (( cap < low )); then
+        if [[ -n "$low" ]] && (( cap < low )) \
+           && ! { [[ "$ac" == "1" ]] && _battery_low_held "$pack"; }; then
             _battery_alert "battery:${pack}:low" \
                 "${pack} at ${cap}% (below ${low}%), ${status//_/ } — ${ac_word}" \
                 "$pack" "$cooldown"

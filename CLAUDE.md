@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-- **Run tests:** `./test/test-anomalous-mon.sh` — pass/fail suite, no side effects (all I/O mocked, redirected to `$(mktemp -d)`). 143 checks.
+- **Run tests:** `./test/test-anomalous-mon.sh` — pass/fail suite, no side effects (all I/O mocked, redirected to `$(mktemp -d)`). 151 checks.
 - **Run the live tests:** `./test/test-live.sh` (opt-in; also gated by `ANOMALOUS_MON_LIVE_TESTS=1`). Exercises the **real** samplers (pidstat/df/`/proc`/journalctl/find) plus true end-to-end: spawns a real growing process and asserts a `mem:runaway` alert fires through the real `/proc` sampler (and reads the message back), and runs a real OOM inside a `runcapped` scope to confirm containment. Needs `pidstat`, user `systemd-run`, `python3`, a journal; briefly allocates a few hundred MB. This is the layer the mocked suite can't cover.
 - **Run a single test:** there's no test selector. The suite is a single bash file with inline assertions; comment out sections you don't want to run, or copy the `reset_test_state` + assertion block into a scratch script that sources the libs.
 - **Run one monitoring cycle manually:** `bin/anomalous-mon` (with no args). This is what the systemd timer invokes — safe to run ad-hoc.
@@ -128,7 +128,7 @@ Proactive — fires *before* the kernel OOM killer, unlike the journal OOM detec
 
 **Opt-in per host** — written for a laptop that runs 24/7 on AC as a server (t480-server) with its charge capped below 100% for pack longevity. The tracked config ships all three settings empty; with all three empty `battery_check` returns before sampling, so desktops and everyday laptops are untouched. A host enables checks in `etc/anomalous-mon.conf.local`. Three independent checks per pack, each with its own key `battery:<pack>:<check>` and a shared `BATTERY_COOLDOWN`:
 
-- **low** — capacity < `BATTERY_LOW_PCT`. The message distinguishes *AC offline* (running on battery: breaker trip or outage) from *AC online* (the pack is not charging back up: charge-cap/EC fault or a failing pack).
+- **low** — capacity < `BATTERY_LOW_PCT`. The message distinguishes *AC offline* (running on battery: breaker trip or outage) from *AC online*, where it goes by the pack's status: *Charging* (already recovering: it ran low or its gauge corrected itself), *Discharging* (force-discharge left on, or an EC fault), anything else (not charging back up: charge-cap/EC fault or a failing pack). A deliberate drain can mute this check for one pack by writing `<pack> <expiry-epoch>` to `/run/battery-capacity-test.hold` (`_BATTERY_HOLD_FILE` seam); it applies only while AC is online and only until the expiry.
 - **high** — capacity > `BATTERY_HIGH_PCT`: the charge cap is not holding. Don't enable it until the packs are actually below it, or it fires immediately.
 - **threshold** — `charge_control_end_threshold` != `BATTERY_EXPECT_END_THRESHOLD`: the cap itself was lost (EC reset, unit not applied). The leading indicator — *high* only notices after the pack has charged past the cap.
 
